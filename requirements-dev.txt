@@ -2,5 +2,6 @@
 
 # Development tooling (never vendored into plugin.zip: only requirements.txt is).
 pytest>=8.0
-git+https://github.com/stefare90/musicare_plugin_sdk.git@feat/sdk-monolith#subdirectory=python/sdk
-git+https://github.com/stefare90/musicare_plugin_sdk.git@feat/sdk-monolith#subdirectory=python/plugin_builder
+# One distribution for every plugin package, installed from the platform's main branch.
+git+https://github.com/stefare90/musicare_plugin_sdk.git@main#subdirectory=python/sdk
+git+https://github.com/stefare90/musicare_plugin_sdk.git@main#subdirectory=python/plugin_builder
