@@ -3,7 +3,12 @@
 import json
 from pathlib import Path
 
-from musicare_metadata_plugin_sdk import BaseMetadataPlugin, IListen, SearchCategory
+from musicare_metadata_plugin_sdk import (
+    CONTRACT_VERSION,
+    BaseMetadataPlugin,
+    IListen,
+    SearchCategory,
+)
 
 from src.main import get_plugin
 from src.plugin import USER_AGENT
@@ -27,6 +32,15 @@ def test_get_plugin_returns_a_metadata_plugin():
     # The client must actually send it: the wiring (not just the constant) is
     # what the providers see.
     assert plugin._search._client._user_agent == USER_AGENT
+
+
+def test_manifest_declares_the_installed_sdk_contract():
+    # The host gates loading on ``pluginSdkVersion``, and the plugin runs against the SDK it
+    # imports: a bump on one side alone must fail here, not on a device.
+    assert _MANIFEST["pluginSdkVersion"] == CONTRACT_VERSION, (
+        f"plugin.json declares pluginSdkVersion {_MANIFEST['pluginSdkVersion']!r} "
+        f"but the installed SDK is {CONTRACT_VERSION!r}"
+    )
 
 
 def test_implemented_interfaces_behave_without_network():

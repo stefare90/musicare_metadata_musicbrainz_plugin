@@ -370,6 +370,13 @@ python3 -m venv .venv
 .venv/bin/python -m pytest test/ -q -m live
 ```
 
+`requirements-dev.txt` installs the platform SDK (`#subdirectory=python/sdk`) and the
+`musicare-plugin-builder`.
+
+`musicare_metadata_plugin_sdk.CONTRACT_VERSION` is the contract version of the metadata
+domain: the manifest's `pluginSdkVersion` must equal it, and the offline suite fails on any
+drift.
+
 ## Packaging and end-to-end verification
 
 ```bash
