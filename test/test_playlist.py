@@ -150,16 +150,16 @@ def test_update_playlist_merges_with_the_current_document(tmp_path):
     playlist.update_playlist("pl-1", name="Renamed")
 
 
-def test_add_tracks_builds_jspf_entries_with_a_position(tmp_path):
+def test_add_tracks_sends_only_the_identifier_and_keeps_the_position(tmp_path):
     def handler(url, params):
-        if "playlist/pl-1" in url:
-            return {"playlist": {"track": []}}
-        assert url.endswith("recording/rec-1")
-        return {"title": "Song", "artist-credit": [{"artist": {"id": "a1", "name": "A"}}]}
+        assert "playlist/pl-1" in url
+        return {"playlist": {"track": []}}
+
+    bodies = []
 
     def post_handler(url, body):
         assert url.endswith("playlist/pl-1/item/add")
-        assert body["index"] == 3
+        bodies.append(body)
         return {}
 
     playlist, _, _ = _playlist(tmp_path, handler, post_handler)
@@ -168,32 +168,28 @@ def test_add_tracks_builds_jspf_entries_with_a_position(tmp_path):
 
     assert result.added == 1
     assert result.already_present == []
+    assert bodies[0]["index"] == 3
+    # ListenBrainz keeps only the recording MBID of an added item.
+    assert bodies[0]["playlist"]["track"] == [
+        {"identifier": "https://musicbrainz.org/recording/rec-1"}
+    ]
 
 
-def test_add_tracks_embeds_the_release_group_in_the_entry(tmp_path):
+def test_add_tracks_never_resolves_the_recording_on_musicbrainz(tmp_path):
     def handler(url, params):
-        if "playlist/pl-1" in url:
-            return {"playlist": {"track": []}}
-        assert url.endswith("recording/rec-1")
-        return {
-            "title": "Song",
-            "artist-credit": [{"artist": {"id": "a1", "name": "A"}}],
-            "releases": [
-                {
-                    "id": "rel",
-                    "title": "Album",
-                    "release-group": {"id": "g1", "primary-type": "Album"},
-                }
-            ],
-        }
+        assert "playlist/pl-1" in url
+        return {"playlist": {"track": []}}
 
-    playlist, client, _ = _playlist(tmp_path, handler, lambda url, body: {})
+    bodies = []
+    playlist, client, _ = _playlist(
+        tmp_path, handler, lambda url, body: bodies.append(body) or {}
+    )
 
     playlist.add_tracks("pl-1", ["rec-1"])
 
-    entries = [body for kind, url, body in client.calls if kind == "post"]
-    extension = entries[0]["playlist"]["track"][0]["extension"]
-    assert extension[MB_TRACK_EXTENSION]["release_group_mbid"] == "g1"
+    # The server discards the rest of the item, so a MusicBrainz outage must not fail an add.
+    assert _recording_lookups(client) == []
+    assert "Unknown" not in str(bodies)
 
 
 def test_add_tracks_skips_tracks_already_in_the_playlist(tmp_path):
@@ -271,18 +267,17 @@ def test_add_tracks_reports_every_occurrence_of_an_already_present_id(tmp_path):
     assert [body for kind, url, body in client.calls if kind == "post"] == []
 
 
-def test_add_tracks_propagates_a_resolution_failure_without_writing(tmp_path):
+def test_add_tracks_propagates_a_write_failure(tmp_path):
     def handler(url, params):
-        if "playlist/pl-1" in url:
-            return {"playlist": {"track": []}}
-        raise NotFoundError("recording gone")
+        return {"playlist": {"track": []}}
 
-    playlist, client, _ = _playlist(tmp_path, handler, lambda url, body: {})
+    def post_handler(url, body):
+        raise TransportError("listenbrainz refused the write")
 
-    with pytest.raises(NotFoundError):
+    playlist, _, _ = _playlist(tmp_path, handler, post_handler)
+
+    with pytest.raises(TransportError):
         playlist.add_tracks("pl-1", ["t2"])
-
-    assert [body for kind, url, body in client.calls if kind == "post"] == []
 
 
 def test_remove_tracks_deletes_the_matching_indices_in_reverse(tmp_path):
@@ -377,6 +372,14 @@ def _artist_lookups(client):
     return [url for kind, url, _ in client.calls if "ws/2/artist/" in url]
 
 
+def _recording_lookups(client):
+    return [
+        params
+        for kind, url, params in client.calls
+        if kind == "get" and url.rstrip("/").endswith("ws/2/recording")
+    ]
+
+
 def test_tracks_resolve_packed_artists_from_their_mbids_in_one_lookup(tmp_path):
     payload = _packed_playlist(
         _identified_entry("t1", "Uno con Due", "u1", "u2"),
@@ -448,3 +451,161 @@ def test_radio_tracks_resolve_packed_artists_from_their_mbids(tmp_path):
     page = playlist.tracks("radio:tag:chill")
 
     assert [artist.name for artist in page.items[0].artists] == ["Uno", "Due"]
+
+
+# Real payload of
+# `recording?query=rid:034dcb86…&limit=1&inc=artist-credits+releases+release-groups`
+# (07/12/2026), trimmed to the fields the plugin reads.
+_CORVETTO_ID = "034dcb86-76d4-4d53-93d1-1a65a9488a6a"
+_CORVETTO_GROUP = "f0dffa90-b75b-48ba-8a10-34d64d542b19"
+_CORVETTO_BATCH = {
+    "count": 1,
+    "offset": 0,
+    "recordings": [
+        {
+            "id": _CORVETTO_ID,
+            "score": 100,
+            "title": "Corvetto",
+            "length": 196475,
+            "first-release-date": "2026-12-04",
+            "artist-credit": [
+                {
+                    "name": "Pinguini Tattici Nucleari",
+                    "artist": {
+                        "id": "a54d8a81-afd1-4b7c-a33b-eae15fdcee05",
+                        "name": "Pinguini Tattici Nucleari",
+                        "sort-name": "Pinguini Tattici Nucleari",
+                    },
+                }
+            ],
+            "releases": [
+                {
+                    "id": "8d1e751f-1511-432a-ba92-866bc56c373b",
+                    "title": "Replay",
+                    "status": "Official",
+                    "track-count": 12,
+                    "release-group": {
+                        "id": _CORVETTO_GROUP,
+                        "title": "Replay",
+                        "primary-type": "Album",
+                    },
+                }
+            ],
+        }
+    ],
+}
+
+
+def _bare_playlist(*recording_ids):
+    """What ListenBrainz returns for an item it could not resolve: the MBID alone."""
+    return {
+        "playlist": {
+            "title": "Canzoni da aggiustare",
+            "creator": "Stefare",
+            "track": [
+                {"identifier": [f"https://musicbrainz.org/recording/{rid}"]}
+                for rid in recording_ids
+            ],
+        }
+    }
+
+
+def _bare_handler(payload, batch=None, error=None):
+    def handler(url, params):
+        if url.rstrip("/").endswith("ws/2/recording"):
+            if error is not None:
+                raise error
+            return batch if batch is not None else {"count": 0, "recordings": []}
+        return payload
+
+    return handler
+
+
+def test_tracks_resolve_a_bare_entry_from_its_recording(tmp_path):
+    playlist, client, _ = _playlist(
+        tmp_path, _bare_handler(_bare_playlist(_CORVETTO_ID), _CORVETTO_BATCH)
+    )
+
+    page = playlist.tracks("pl-1")
+
+    track = page.items[0]
+    assert track.name == "Corvetto"
+    assert [artist.name for artist in track.artists] == ["Pinguini Tattici Nucleari"]
+    assert [artist.id for artist in track.artists] == ["a54d8a81-afd1-4b7c-a33b-eae15fdcee05"]
+    assert track.duration_ms == 196475
+    assert track.album.id == f"rg:{_CORVETTO_GROUP}"
+    assert track.album.name == "Replay"
+    assert track.album.images[0].url == (
+        f"https://coverartarchive.org/release-group/{_CORVETTO_GROUP}/front-250.jpg"
+    )
+    lookups = _recording_lookups(client)
+    assert len(lookups) == 1
+    assert lookups[0]["query"] == f"rid:{_CORVETTO_ID}"
+    assert lookups[0]["limit"] == 1
+
+
+def test_tracks_make_no_recording_lookup_for_complete_entries(tmp_path):
+    playlist, client, _ = _playlist(tmp_path, lambda url, params: _PLAYLIST)
+
+    page = playlist.tracks("pl-1")
+
+    assert [track.name for track in page.items] == ["One", "Two"]
+    assert _recording_lookups(client) == []
+
+
+def test_one_batch_resolves_a_whole_page_and_is_remembered(tmp_path):
+    payload = _bare_playlist("r1", "r2", "r3")
+    batch = {
+        "recordings": [
+            {
+                "id": "r2",
+                "title": "Due",
+                "artist-credit": [{"artist": {"id": "a2", "name": "B"}}],
+            }
+        ]
+    }
+    playlist, client, _ = _playlist(tmp_path, _bare_handler(payload, batch))
+
+    page = playlist.tracks("pl-1")
+
+    assert [track.name for track in page.items] == ["Unknown Track", "Due", "Unknown Track"]
+    lookups = _recording_lookups(client)
+    assert len(lookups) == 1
+    assert lookups[0]["limit"] == 3
+    assert lookups[0]["query"] == "rid:r1 OR rid:r2 OR rid:r3"
+
+    playlist.tracks("pl-1")
+
+    # r2 is cached; the ids MusicBrainz did not return are retried, so a late index
+    # entry can still show up without restarting the plugin.
+    assert _recording_lookups(client)[-1]["query"] == "rid:r1 OR rid:r3"
+
+
+def test_a_bare_entry_stays_unknown_when_musicbrainz_does_not_know_it(tmp_path):
+    playlist, _, _ = _playlist(tmp_path, _bare_handler(_bare_playlist(_CORVETTO_ID)))
+
+    page = playlist.tracks("pl-1")
+
+    assert page.items[0].name == "Unknown Track"
+    assert [artist.name for artist in page.items[0].artists] == ["Unknown Artist"]
+
+
+def test_a_failed_recording_lookup_degrades_to_the_entry(tmp_path):
+    playlist, _, _ = _playlist(
+        tmp_path,
+        _bare_handler(_bare_playlist(_CORVETTO_ID), error=TransportError("musicbrainz down")),
+    )
+
+    page = playlist.tracks("pl-1")
+
+    assert page.items[0].name == "Unknown Track"
+    assert page.total == 1
+
+
+def test_radio_tracks_resolve_a_bare_entry_too(tmp_path):
+    radio = {"payload": {"jspf": {"playlist": {"track": _bare_playlist(_CORVETTO_ID)["playlist"]["track"]}}}}
+    playlist, _, _ = _playlist(tmp_path, _bare_handler(radio, _CORVETTO_BATCH))
+
+    page = playlist.tracks("radio:tag:chill")
+
+    assert page.items[0].name == "Corvetto"

@@ -204,18 +204,29 @@ to keep in sync.
   **every** path that builds a `Playlist` from a raw ListenBrainz document — the library list
   and *Created For You* included, not just `get_playlist`; a missing `extension` or a missing
   `public` key reads as private, which is ListenBrainz's default.
+- `playlist.tracks` reads the JSPF entries ListenBrainz exports. ListenBrainz stores an
+  added item as the **recording MBID alone** and fills title, creator and album from its own
+  MusicBrainz replica when the playlist is exported, so an entry that replica does not know yet
+  (a very recent release, for instance) comes back **bare**. Those rows are resolved here with
+  **one batched MusicBrainz search per page** (`recording?query=rid:a OR rid:b…`, `limit` equal
+  to the number of ids, `inc=artist-credits+releases+release-groups`, cached for the session),
+  so the row shows its title and artists — and gains the album and cover it never had.
+  Complete entries cost no request; a failed lookup degrades to the entry itself instead of
+  failing the page, and an id MusicBrainz does not know at all still reads as `Unknown Track` /
+  `Unknown Artist`: a display fallback, never a rewrite.
 - `playlist.add_tracks` is **idempotent** and **reports what it changed**: it returns an
   `AddTracksResult { added, already_present }`. An id already in the playlist (or repeated
   within the batch) is not added again and is listed in `already_present`; `added` counts the
-  new tracks actually sent to ListenBrainz after their JSPF entry is resolved, so adding a
-  track that is already there is a successful no-op with `added: 0` and **no request**. The
-  new tracks keep their order and the requested `position`. The outcome is returned only after
-  the write succeeds, and a failure is a call-level error (one of the typed errors), never a
-  partial result — the call is idempotent, so retrying it is safe. The entries the plugin
-  writes carry the album's `release_group_mbid`, so a playlist built from the app shows the
-  album cover; an entry ListenBrainz already holds keeps its own release reference. The
-  trade-off is that a deliberate repetition of the same recording in the same playlist cannot
-  be expressed through this API.
+  new tracks actually sent to ListenBrainz, so adding a track that is already there is a
+  successful no-op with `added: 0` and **no request**. The new tracks keep their order and the
+  requested `position`. The outcome is returned only after the write succeeds, and a failure is
+  a call-level error (one of the typed errors), never a partial result — the call is idempotent,
+  so retrying it is safe. Each item carries **only the recording identifier**: ListenBrainz
+  discards every other field of an added item (measured: a deliberately wrong title comes back
+  as the provider's own) and resolves the metadata from its replica on export, so asking
+  MusicBrainz here would spend one throttled request per track and add a failure mode to a
+  write that does not need it. The trade-off is that a deliberate repetition of the same
+  recording in the same playlist cannot be expressed through this API.
 
 ## Authentication
 
@@ -388,7 +399,7 @@ drift.
 # and the harness treats an empty expected method as a failure.
 ../musicare_plugin_sdk/dart/harness/test_metadata_plugin.sh linux \
   "$(realpath plugin.zip)" "weekly" \
-  "manifest.repository,search.chips,search.tracks,search.albums,search.artists,search.playlists,album.getAlbum,artist.getArtist,track.getTrack,auth.isAuthenticated"
+  "manifest.repository,search.chips,search.tracks,search.albums,search.artists,search.playlists,album.getAlbum,artist.getArtist,track.getTrack,auth.status"
 ```
 
 `musicare-build` comes from `musicare-plugin-builder` (a dev dependency; the metadata SDK

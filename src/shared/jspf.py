@@ -193,6 +193,23 @@ def track_identifier(track: Dict[str, Any]) -> Optional[str]:
     return str(identifiers[0])
 
 
+def recording_id(track: Dict[str, Any]) -> str:
+    """The recording MBID an entry points at, or ``""`` when it has no identifier."""
+    identifier = track_identifier(track)
+    return identifier.rsplit("/", 1)[-1] if identifier else ""
+
+
+def has_metadata(track: Dict[str, Any]) -> bool:
+    """Whether the entry carries both a title and a credited name.
+
+    ListenBrainz exports an item its MusicBrainz replica cannot resolve as the identifier
+    alone, so this is what tells a complete row from one that needs a lookup.
+    """
+    title = str(track.get("title") or "").strip()
+    creator = str(track.get("creator") or "").strip()
+    return bool(title and creator)
+
+
 def build_track(
     track: Dict[str, Any], artist_names: Optional[Dict[str, str]] = None
 ) -> Optional[Track]:

@@ -18,10 +18,9 @@ from musicare_metadata_plugin_sdk import (
     User,
 )
 
-from ..shared import jspf
+from ..shared import jspf, mapping
 from ..net import HttpClient
 from ..service import ListenBrainz
-from ..shared.mapping import select_release
 from ..shared.providers import (
     LISTENBRAINZ_SITE,
     MOOD_PLAYLISTS,
@@ -45,6 +44,7 @@ class MusicBrainzPlaylist(IPlaylist):
         self._client = client
         self._user = user
         self._artist_name_cache: Dict[str, str] = {}
+        self._recording_cache: Dict[str, Dict[str, Any]] = {}
 
     def _raw_playlist(self, id: str) -> Dict[str, Any]:
         if id.startswith("radio:"):
@@ -77,10 +77,11 @@ class MusicBrainzPlaylist(IPlaylist):
         entries = raw.get("track")
         page = entries[offset : offset + limit] if isinstance(entries, list) else []
         names = self._artist_names(page)
+        recordings = self._recordings(page)
         items: List[Track] = []
         for entry in page:
             if isinstance(entry, dict):
-                track = jspf.build_track(entry, names)
+                track = self._build_track(entry, names, recordings)
                 if track is not None:
                     items.append(track)
         total = len(entries) if isinstance(entries, list) else 0
@@ -154,7 +155,12 @@ class MusicBrainzPlaylist(IPlaylist):
             new_ids.append(track_id)
         if not new_ids:
             return AddTracksResult(added=0, already_present=already_present)
-        entries = [self._jspf_track(track_id) for track_id in new_ids]
+        # ListenBrainz keeps only the recording MBID of an added item and resolves the
+        # metadata from its own MusicBrainz replica when the playlist is exported, so
+        # asking MusicBrainz here would spend a throttled request per track for nothing.
+        entries = [
+            {"identifier": external_uri("recording", track_id)} for track_id in new_ids
+        ]
         self._lb.add_items(playlist_id, entries, position)
         return AddTracksResult(added=len(entries), already_present=already_present)
 
@@ -211,14 +217,72 @@ class MusicBrainzPlaylist(IPlaylist):
         entries = playlist.get("track") if isinstance(playlist, dict) else None
         page = entries[offset : offset + limit] if isinstance(entries, list) else []
         names = self._artist_names(page)
+        recordings = self._recordings(page)
         items: List[Track] = []
         for entry in page:
             if isinstance(entry, dict):
-                track = jspf.build_track(entry, names)
+                track = self._build_track(entry, names, recordings)
                 if track is not None:
                     items.append(track)
         total = len(entries) if isinstance(entries, list) else 0
         return PaginatedResult(items=items, total=total, offset=offset, limit=limit)
+
+    @staticmethod
+    def _build_track(
+        entry: Dict[str, Any],
+        names: Dict[str, str],
+        recordings: Dict[str, Dict[str, Any]],
+    ) -> Optional[Track]:
+        """Build an entry, preferring the recording MusicBrainz returns for a bare one."""
+        if not jspf.has_metadata(entry):
+            recording = recordings.get(jspf.recording_id(entry))
+            if recording is not None:
+                # A resolved recording carries its releases too, so the row gets the
+                # album and the cover the playlist entry never had.
+                return mapping.build_track(recording)
+        return jspf.build_track(entry, names)
+
+    def _recordings(self, entries: List[Any]) -> Dict[str, Dict[str, Any]]:
+        """Resolve the recordings of entries ListenBrainz left without metadata.
+
+        ListenBrainz stores an added item as the recording MBID alone and fills title and
+        creator from its own MusicBrainz replica when the playlist is exported, so a
+        recording that replica does not have yet comes back as a bare identifier. One
+        batched search covers the whole page; entries that carry their metadata cost no
+        request, and a failed lookup degrades to the entry instead of failing the page.
+        """
+        missing: List[str] = []
+        for entry in entries:
+            if not isinstance(entry, dict) or jspf.has_metadata(entry):
+                continue
+            mbid = jspf.recording_id(entry)
+            if mbid and mbid not in self._recording_cache and mbid not in missing:
+                missing.append(mbid)
+        if not missing:
+            return self._recording_cache
+        try:
+            data = self._client.get_json(
+                f"{MUSICBRAINZ_API}recording",
+                params={
+                    "query": " OR ".join(f"rid:{mbid}" for mbid in missing),
+                    # The provider defaults to 25 rows; a page can be larger.
+                    "limit": len(missing),
+                    "inc": "artist-credits+releases+release-groups",
+                    "fmt": "json",
+                },
+            )
+        except Exception:
+            return self._recording_cache
+        recordings = data.get("recordings") if isinstance(data, dict) else None
+        if not isinstance(recordings, list):
+            return self._recording_cache
+        for recording in recordings:
+            if not isinstance(recording, dict):
+                continue
+            mbid = str(recording.get("id") or "")
+            if mbid:
+                self._recording_cache[mbid] = recording
+        return self._recording_cache
 
     def _artist_names(self, entries: List[Any]) -> Dict[str, str]:
         """Resolve the credited names for a page of JSPF entries, in one batched lookup.
@@ -275,32 +339,6 @@ class MusicBrainzPlaylist(IPlaylist):
             if identifier:
                 ids.add(identifier.rsplit("/", 1)[-1])
         return ids
-
-    def _jspf_track(self, track_id: str) -> Dict[str, Any]:
-        data = self._client.get_json(
-            f"{MUSICBRAINZ_API}recording/{track_id}",
-            params={"fmt": "json", "inc": "artist-credits+releases+release-groups"},
-        )
-        title = str(data.get("title") or "Unknown Track") if isinstance(data, dict) else "Unknown Track"
-        artist_name = "Unknown Artist"
-        credits = data.get("artist-credit") if isinstance(data, dict) else None
-        if isinstance(credits, list) and credits and isinstance(credits[0], dict):
-            artist = credits[0].get("artist")
-            if isinstance(artist, dict) and artist.get("name"):
-                artist_name = str(artist["name"])
-        track: Dict[str, Any] = {
-            "identifier": external_uri("recording", track_id),
-            "title": title,
-            "creator": artist_name,
-        }
-        release = select_release(data.get("releases")) if isinstance(data, dict) else None
-        group = release.get("release-group") if isinstance(release, dict) else None
-        group_id = group.get("id") if isinstance(group, dict) else None
-        if group_id:
-            # Reference the album (release group) so the entry's cover is the canonical
-            # one instead of whatever release ListenBrainz happens to store.
-            track["extension"] = {jspf.MB_TRACK_EXTENSION: {"release_group_mbid": str(group_id)}}
-        return track
 
     @staticmethod
     def _cover_art(raw: Dict[str, Any]) -> List[Image]:
