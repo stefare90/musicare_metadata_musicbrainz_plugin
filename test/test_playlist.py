@@ -2,7 +2,12 @@
 
 import pytest
 
-from musicare_metadata_plugin_sdk import AuthRequiredError, NotFoundError, TransportError
+from musicare_metadata_plugin_sdk import (
+    AuthRequiredError,
+    NotFoundError,
+    RateLimitedError,
+    TransportError,
+)
 
 from src.service import Credentials
 from src.service import ListenBrainz
@@ -94,7 +99,7 @@ def test_radio_tracks_are_materialised_from_lb_radio(tmp_path):
             }
         }
     }
-    playlist, client, _ = _playlist(tmp_path, lambda url, params: radio)
+    playlist, client, _ = _playlist(tmp_path, _bare_handler(radio))
 
     page = playlist.tracks("radio:tag:chill")
 
@@ -590,16 +595,70 @@ def test_a_bare_entry_stays_unknown_when_musicbrainz_does_not_know_it(tmp_path):
     assert [artist.name for artist in page.items[0].artists] == ["Unknown Artist"]
 
 
-def test_a_failed_recording_lookup_degrades_to_the_entry(tmp_path):
+def test_a_failed_recording_lookup_is_raised_so_the_host_can_retry(tmp_path):
     playlist, _, _ = _playlist(
         tmp_path,
         _bare_handler(_bare_playlist(_CORVETTO_ID), error=TransportError("musicbrainz down")),
     )
 
+    with pytest.raises(TransportError):
+        playlist.tracks("pl-1")
+
+
+def test_a_rate_limited_recording_lookup_is_raised(tmp_path):
+    playlist, _, _ = _playlist(
+        tmp_path,
+        _bare_handler(
+            _bare_playlist(_CORVETTO_ID),
+            error=RateLimitedError("musicbrainz throttled", retryable=True),
+        ),
+    )
+
+    with pytest.raises(RateLimitedError):
+        playlist.tracks("pl-1")
+
+
+def test_a_not_found_recording_lookup_is_raised(tmp_path):
+    # The search answers 200 with zero rows for an id it does not know, so a 404 is a
+    # provider fault: degrading it would turn the fault into "Unknown Track" data.
+    playlist, _, _ = _playlist(
+        tmp_path,
+        _bare_handler(_bare_playlist(_CORVETTO_ID), error=NotFoundError("404")),
+    )
+
+    with pytest.raises(NotFoundError):
+        playlist.tracks("pl-1")
+
+
+def test_an_unexpected_recording_search_response_is_an_error(tmp_path):
+    playlist, _, _ = _playlist(
+        tmp_path, _bare_handler(_bare_playlist(_CORVETTO_ID), batch={"count": 1})
+    )
+
+    with pytest.raises(TransportError):
+        playlist.tracks("pl-1")
+
+
+def test_a_failed_recording_lookup_is_not_cached(tmp_path):
+    lookups = {"n": 0}
+
+    def handler(url, params):
+        if url.rstrip("/").endswith("ws/2/recording"):
+            lookups["n"] += 1
+            if lookups["n"] == 1:
+                raise RateLimitedError("musicbrainz throttled", retryable=True)
+            return _CORVETTO_BATCH
+        return _bare_playlist(_CORVETTO_ID)
+
+    playlist, client, _ = _playlist(tmp_path, handler)
+
+    with pytest.raises(RateLimitedError):
+        playlist.tracks("pl-1")
+
     page = playlist.tracks("pl-1")
 
-    assert page.items[0].name == "Unknown Track"
-    assert page.total == 1
+    assert page.items[0].name == "Corvetto"
+    assert len(_recording_lookups(client)) == 2
 
 
 def test_radio_tracks_resolve_a_bare_entry_too(tmp_path):

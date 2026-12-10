@@ -211,9 +211,13 @@ to keep in sync.
   **one batched MusicBrainz search per page** (`recording?query=rid:a OR rid:b…`, `limit` equal
   to the number of ids, `inc=artist-credits+releases+release-groups`, cached for the session),
   so the row shows its title and artists — and gains the album and cover it never had.
-  Complete entries cost no request; a failed lookup degrades to the entry itself instead of
-  failing the page, and an id MusicBrainz does not know at all still reads as `Unknown Track` /
-  `Unknown Artist`: a display fallback, never a rewrite.
+  Complete entries cost no request, and an id MusicBrainz does not know at all still reads as
+  `Unknown Track` / `Unknown Artist`: a display fallback for missing data, never a rewrite.
+  A lookup that fails after the client's own retries (429/5xx/transport) **raises** the
+  matching typed error instead: under throttling the page fails with a retryable error (the
+  app's error card offers *Retry*) rather than showing fake `Unknown` rows that an outage
+  invented. The same applies to a 404 from the search endpoint, which answers 200 with zero
+  rows for an unknown id, and to an anomalous response body (`transport_error`).
 - `playlist.add_tracks` is **idempotent** and **reports what it changed**: it returns an
   `AddTracksResult { added, already_present }`. An id already in the playlist (or repeated
   within the batch) is not added again and is listed in `already_present`; `added` counts the
@@ -339,7 +343,8 @@ would record a real listen.
   must fail with a typed error — `retryable` on a network cause — never an empty result:
   a reachable provider that has no data is a legitimate empty, an unreachable or anomalous
   one is an error. This is why `related()` propagates instead of using a best-effort
-  helper.
+  helper, and why `playlist.tracks` raises when it cannot resolve a bare entry: the rows it
+  would otherwise show are placeholders an outage made up, not data.
 - **"There is none" is not an error.** A section the host hides when empty must answer
   `[]`, not raise: a 404 from the popularity endpoint, a 404 from the Labs similarity
   endpoint and a 404 from the release-group browse of an artist MusicBrainz does not know.

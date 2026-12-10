@@ -15,6 +15,7 @@ from musicare_metadata_plugin_sdk import (
     PaginatedResult,
     Playlist,
     Track,
+    TransportError,
     User,
 )
 
@@ -249,7 +250,10 @@ class MusicBrainzPlaylist(IPlaylist):
         creator from its own MusicBrainz replica when the playlist is exported, so a
         recording that replica does not have yet comes back as a bare identifier. One
         batched search covers the whole page; entries that carry their metadata cost no
-        request, and a failed lookup degrades to the entry instead of failing the page.
+        request. A recording the provider does not know keeps the entry's placeholder; a
+        lookup that fails after the client's own retries is raised, because an outage must
+        not read as data the provider never returned. The search answers 200 with zero rows
+        for an id it does not have, so any error here is a provider fault, not an unknown id.
         """
         missing: List[str] = []
         for entry in entries:
@@ -260,22 +264,21 @@ class MusicBrainzPlaylist(IPlaylist):
                 missing.append(mbid)
         if not missing:
             return self._recording_cache
-        try:
-            data = self._client.get_json(
-                f"{MUSICBRAINZ_API}recording",
-                params={
-                    "query": " OR ".join(f"rid:{mbid}" for mbid in missing),
-                    # The provider defaults to 25 rows; a page can be larger.
-                    "limit": len(missing),
-                    "inc": "artist-credits+releases+release-groups",
-                    "fmt": "json",
-                },
-            )
-        except Exception:
-            return self._recording_cache
+        data = self._client.get_json(
+            f"{MUSICBRAINZ_API}recording",
+            params={
+                "query": " OR ".join(f"rid:{mbid}" for mbid in missing),
+                # The provider defaults to 25 rows; a page can be larger.
+                "limit": len(missing),
+                "inc": "artist-credits+releases+release-groups",
+                "fmt": "json",
+            },
+        )
         recordings = data.get("recordings") if isinstance(data, dict) else None
         if not isinstance(recordings, list):
-            return self._recording_cache
+            raise TransportError(
+                "MusicBrainz returned an unexpected recording search response"
+            )
         for recording in recordings:
             if not isinstance(recording, dict):
                 continue
